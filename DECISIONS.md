@@ -1,51 +1,58 @@
 # DECISIONS.md
 
-Each entry: the choice, the option I rejected, and why.
+Each entry: the choice, the option I rejected, why, and what it costs.
 
 ## 1. User vs member
-
-- Choice: `members` is the main table (the person). Memberships are a separate `memberships` table linked to it, one row per purchase, with its own start and end date.
-- Rejected: putting the membership dates on the member row, and treating "member" as only someone who currently has paid.
-- Why: A person exists before they pay and after their plan expires, so "member" is a state, not a kind of person. When a membership expires we keep the member and their history. A renewal adds a new membership row instead of overwriting old dates. "Is this person a member today?" is answered by checking whether a membership's dates cover today. Staff are not members and log in through their own accounts.
+- Choice: two tables. `users` is a login identity (email, password_hash or google_id, role). `members` is a person at the gym. `members.user_id` is a nullable, unique foreign key to `users(id)`.
+- Rejected: one merged table where every row is both a login and a gym member.
+- Why: the plan's four constraints cannot all hold in one table.
+  - Staff log in but are not members: a user with no member row.
+  - A walk-in member may never log in: a member with `user_id = NULL`.
+  - Google OAuth must find an existing member by email: look up `members.email`, then set `user_id` on that row.
+  - Ownership must map a token to a member id: the token carries the user id, and `members.user_id` gives the member.
+- Cost: one extra lookup (token user id to member id) on member-scoped requests. Two tables to keep consistent.
+- Note: "user" does not mean "paid". Paying is a membership, a separate row with its own dates, so an expired membership never touches the user.
 
 ## 2. Ids (uuid vs bigint identity)
-
-- Choice: uuidv7
-- Rejected: bigint identity (and random uuidv4)
-- Why: Ids show up in URLs, and sequential bigints let anyone guess neighbouring ids and estimate how many members we have. uuidv7 is not guessable. It is also time-ordered, so new rows land at the end of the index, which keeps inserts fast, unlike random uuidv4. Costs we accept: 16 bytes instead of 8, and the id reveals roughly when the row was created. Unguessable ids do not replace permission checks on every request.
+- Choice: uuid, `DEFAULT gen_random_uuid()` (built in since Postgres 13, no extension).
+- Rejected: `bigint GENERATED ALWAYS AS IDENTITY`.
+- Why: bigint is also generated automatically, so that is not the reason. Ids appear in URLs. With `/members/7`, anyone can try `/members/8`; a missed ownership check then leaks real data. A uuid cannot be guessed, so a bug is much harder to exploit. A uuid can also be generated before the insert.
+- Cost: 16 bytes instead of 8, random values index slightly worse, and ids are unpleasant to type in `.http` files. Negligible at gym scale.
 
 ## 3. Money (numeric rupees vs integer paise)
+- Choice: integer paise, stored as `integer` in columns named `price_paise` and `amount_paise`. Formatting to rupees happens only in the client.
+- Rejected: `numeric(10,2)` rupees.
+- Why: "we work in whole numbers" argues for an integer type, not for numeric with two decimals. With GST, 18% of 999 is 1178.82, so real amounts are not whole rupees. node-pg returns `numeric` (and `SUM(numeric)`) as a string, so the revenue query and the API type would need a conversion on every read, and a float would silently lose precision. Integers come back as JavaScript numbers and sum exactly.
+- Cost: every API response and request must say whether a value is paise. Mixing the two is the main bug risk, so the unit is in the column and field name.
 
-- Choice: numeric rupees, `numeric(10,2)`
-- Rejected: integer paise
-- Why: Gym fees are whole rupees today, and `numeric` stores them exactly (no float rounding errors) and reads naturally as 1500.00. Integer paise would force x100 and /100 conversions at every edge for no benefit right now. The `pg` driver returns `numeric` as a string, so we convert at the boundary and never add them as floats. Revisit if GST, discounts or pro-rated fees start producing awkward fractions.
-
-## 4. Status vs dates (which wins at check-in, who moves to expired)
-
-- Choice: dates win
-- Rejected: trusting the status column
-- Why: At check-in we compare the membership's end date with today (in IST, using a `DATE` column), so an expired member is blocked immediately even if no job has run yet. The status is a cached label that a scheduled job updates, moving memberships past their end date to `expired`, so lists and reports stay tidy. If the job is late or fails, the label can be wrong, but access control is still correct.
+## 4. Status vs dates (which wins at check-in, who moves it to expired)
+- Choice: the dates win. Check-in accepts a membership only when `status = 'active'` AND `end_date` is on or after today, compared in `GYM_TIMEZONE`. A job (Day 16) and the check-in path also set `status = 'expired'` when `end_date` has passed.
+- Rejected: trusting `status` alone.
+- Why: a stored status is a cache of the dates, and a cache can be stale. The seed includes one row that says active but is past its end date, and check-in must refuse it. Keeping the stored status in sync is still needed, because the dashboard counts active members and a renewal must not hit the one-active index (decision 5) because of a stale row.
+- Cost: two places update status (the read-time check and the job), so both must use one shared function.
 
 ## 5. One active membership per member
+- Choice: one live membership per member, enforced in the database: a partial unique index on `memberships(member_id) WHERE status IN ('active', 'frozen')`. Renewing before expiry extends the current row's end date rather than adding a second row.
+- Rejected: allowing several concurrent memberships, such as stacking a new plan on an old one.
+- Why: a rule checked only in the service breaks when two requests arrive at once. Both pass the check, both insert. The unique index rejects the second one. Frozen counts as live so a paused member cannot also buy a second plan.
+- Cost: the partial index must stay in step with status values (decision 4), and renewals need their own code path.
 
-- Choice: one active membership per member, enforced by the database with a partial unique index on `member_id` where `status = 'active'`
-- Rejected: allowing several active memberships at once (stacked or overlapping)
-- Why: Check-in and reports then have a single answer to "what is their current membership?". An app-level check alone can race: two staff pressing Renew at the same moment could both pass it. A renewal before expiry creates the next membership starting after the current end date, not a second active one. Because status can be stale (see #4), a renewal runs in one transaction: mark the old row `expired` if its end date has passed, then insert the new one.
-
-## 6. Deleting a member (CASCADE / RESTRICT / soft delete)
-
-- Choice: soft delete (a `deleted_at` column)
-- Rejected: CASCADE and RESTRICT
-- Why: Payment and attendance history must never disappear. CASCADE would silently erase it when a member is removed. RESTRICT would block deletion but give staff no way to remove someone from view. With soft delete the member disappears from lists and their history stays intact. Costs we accept: every query must filter `deleted_at IS NULL`, and unique fields such as phone or email need a partial unique index that ignores deleted rows.
+## 6. Deleting a member
+- Choice: soft delete. `members.deleted_at timestamptz NULL`. `DELETE /members/:id` sets it. Foreign keys stay `ON DELETE RESTRICT` as a safety net, so a stray hard delete fails instead of destroying history.
+- Rejected: `ON DELETE CASCADE`. A hard delete under RESTRICT was also considered, but it would block deleting any member who has history, and the real requirement is to keep the record.
+- Why: memberships and check-ins are financial and attendance history. Cascading would change past revenue after the fact. Soft delete keeps the member's history and the stats stable.
+- Cost: every member query needs `deleted_at IS NULL`. Email uniqueness must be a partial unique index `WHERE deleted_at IS NULL`, otherwise a deleted member's email can never be reused.
 
 ## 7. Reminder idempotency (column vs membership_reminders table)
-
-- Choice: `membership_reminders` table
-- Rejected: a `reminder_sent_at` column on memberships
-- Why: A membership gets several reminders (for example 7 days before, 1 day before, and expired), and one column can hold only one. The table has a row per (membership, reminder type) with a unique constraint, and the job inserts with `ON CONFLICT DO NOTHING` and sends only if a row was actually inserted. If the job runs twice (retry, restart, two workers), the reminder is sent once. It also records when each reminder went out.
+- Choice: a `membership_reminders` table with `UNIQUE (membership_id, kind)`, where kind is for example `3_days_before`. The job inserts first with `ON CONFLICT DO NOTHING`, and sends only when the insert returned a row.
+- Rejected: a `reminder_sent` boolean column on `memberships`.
+- Why: the insert is an atomic claim. If a job retries, or two workers run, only one gets the row, so only one reminder goes out. A single boolean cannot hold "3 days before" and "1 day before", and it has to be reset on every renewal.
+- Cost: claim-then-send means a crash between the two loses a reminder (at-most-once). Send-then-claim would instead send twice on a crash (at-least-once). For a gym reminder, at-most-once is acceptable, and I choose it.
 
 ## 8. Overbooking (SELECT ... FOR UPDATE vs conditional UPDATE)
-
-- Choice: conditional UPDATE, e.g. `UPDATE class_sessions SET booked = booked + 1 WHERE id = $1 AND booked < capacity`, in the same transaction as the booking insert
-- Rejected: `SELECT ... FOR UPDATE`
-- Why: It is one atomic statement, so the database handles simultaneous requests one at a time. If it updates 0 rows, the class is full. The lock lives only for that statement, whereas `FOR UPDATE` holds a lock across several round trips from Node while our code runs. The cost is a `booked` counter that must stay in sync: increment on booking and decrement on cancellation, in the same transaction as the booking insert or delete. A unique constraint on (class, member) stops the same person booking twice. Revisit `FOR UPDATE` if the rules get richer, such as waitlists or tiered capacity.
+- Choice: conditional UPDATE inside the booking transaction.
+  `UPDATE classes SET spots_left = spots_left - 1 WHERE id = $1 AND spots_left > 0 RETURNING id`
+  Zero rows returned means the class is full, so respond 409. A cancel adds one back. `classes.spots_left` is a column with `CHECK (spots_left BETWEEN 0 AND capacity)`.
+- Rejected: `SELECT ... FOR UPDATE` on the class row, then count bookings, then insert.
+- Why: the check and the decrement are one atomic statement, so there is no gap between "read free spots" and "take one". It holds a row lock only for that statement, instead of for a read, an application round trip and an insert. The CHECK constraint makes drifting out of range impossible even if code has a bug.
+- Cost: `spots_left` duplicates information that the bookings table already holds, so cancel and rebook must keep them in step. This adds one column to migration 004.
